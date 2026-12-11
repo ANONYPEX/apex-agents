@@ -1,7 +1,7 @@
 // KALU V0.4.0 — la puerta (Edge Function "brain-mcp") · Notas + Google (Calendar, Drive)
 // Sin librerías externas. Cada conexión usa su propia llave (Authorization: Bearer bk_... o x-brain-key).
 
-const VERSION = "0.9.0";
+const VERSION = "0.11.0";
 const SB_URL = Deno.env.get("SUPABASE_URL")!;
 const ZONA = "America/Puerto_Rico";
 
@@ -72,7 +72,7 @@ const HERRAMIENTAS = [
   },
   {
     name: "parar_cronometro",
-    description: "Para el cronómetro de una actividad y anota el tiempo transcurrido como rastreo de tiempo. Si solo hay uno corriendo, no hace falta el nombre. Úsalo cuando Alejandro diga que terminó.",
+    description: "Para el cronómetro de una actividad y anota el tiempo transcurrido como rastreo de tiempo. Si tiene vueltas, devuelve el desglose de cada una. Si solo hay uno corriendo, no hace falta el nombre. Úsalo cuando Alejandro diga que terminó.",
     inputSchema: {
       type: "object",
       properties: {
@@ -83,8 +83,20 @@ const HERRAMIENTAS = [
     permiso: "escribir",
   },
   {
+    name: "vuelta_cronometro",
+    description: "Marca una vuelta (parada intermedia) en un cronómetro que está corriendo, sin pararlo, y dice cuánto tardó desde la vuelta anterior. Úsalo cuando Alejandro diga que terminó una parte de la actividad, por ejemplo 'terminé con los pollos' o 'vuelta'. Si hay un solo cronómetro corriendo no hace falta decir cuál. No pidas permiso: marca.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        nombre: { type: "string", description: "Nombre de la vuelta, por ejemplo Pollos, Perra, Tortuga (opcional; si no se dice, se numera)" },
+        cronometro: { type: "string", description: "Actividad del cronómetro donde marcar la vuelta (opcional si hay solo uno corriendo)" },
+      },
+    },
+    permiso: "escribir",
+  },
+  {
     name: "ver_cronometros",
-    description: "Muestra qué cronómetros están corriendo ahora y cuánto llevan.",
+    description: "Muestra qué cronómetros están corriendo ahora, cuánto llevan y sus vueltas.",
     inputSchema: { type: "object", properties: {} },
     permiso: "leer",
   },
@@ -115,6 +127,7 @@ const HERRAMIENTAS = [
         },
         tienda: { type: "string", description: "Filtra compras por tienda, por ejemplo Walmart o El Molino (opcional)" },
         buscar: { type: "string", description: "Palabra o frase a buscar (opcional)" },
+        prioridad: { type: "string", enum: ["alta", "media", "baja"], description: "Filtra por prioridad (opcional). Sin filtro, las altas salen primero." },
         limite: { type: "number", description: "Cuántas notas traer (por defecto 50, máximo 200)" },
       },
     },
@@ -131,6 +144,7 @@ const HERRAMIENTAS = [
         contenido: { type: "string", description: "Texto de la nota. Subtareas dentro del mismo texto." },
         categoria: { type: "string", enum: CATEGORIAS, description: "Por defecto 'Por hacer'" },
         tienda: { type: "string", description: "Obligatoria para Comprar: Walmart, El Molino, Amazon, etc." },
+        prioridad: { type: "string", enum: ["alta", "media", "baja"], description: "Prioridad: alta si es urgente o importante, baja si no corre prisa, media por defecto." },
       },
       required: ["contenido"],
     },
@@ -161,6 +175,7 @@ const HERRAMIENTAS = [
         contenido: { type: "string", description: "Texto nuevo (opcional)" },
         categoria: { type: "string", enum: CATEGORIAS, description: "Categoría nueva (opcional)" },
         tienda: { type: "string", description: "Tienda nueva (opcional)" },
+        prioridad: { type: "string", enum: ["alta", "media", "baja"], description: "Prioridad nueva: alta si es urgente o importante, baja si no corre prisa, media por defecto." },
       },
       required: ["numero"],
     },
@@ -784,6 +799,13 @@ async function ejecutarGoogle(nombre: string, args: any) {
 function normaClave(s: string): string {
   return s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim();
 }
+function fmtSeg(seg: number): string {
+  const s = Math.max(0, Math.round(seg));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m === 0) return r + " s";
+  return r === 0 ? m + " min" : m + " min " + r + " s";
+}
 function sumarDias(f: string, n: number): string {
   const d = new Date(f + "T12:00:00Z");
   d.setUTCDate(d.getUTCDate() + n);
@@ -891,19 +913,31 @@ type Nota = {
   categoria: string;
   estado: string;
   tienda: string | null;
+  prioridad: number;
   fecha_anadida: string;
   fecha_completada: string | null;
 };
-const COLUMNAS = "numero,contenido,categoria,estado,tienda,fecha_anadida,fecha_completada";
+const COLUMNAS = "numero,contenido,categoria,estado,tienda,fecha_anadida,fecha_completada,prioridad";
 
 function linea(n: Nota): string {
   const partes = [n.categoria];
   if (n.tienda) partes.push(n.tienda);
+  if (n.prioridad === 1) partes.push("PRIORIDAD ALTA");
+  else if (n.prioridad === 3) partes.push("prioridad baja");
   if (n.estado !== "pendiente") partes.push(n.estado.replace("_", " "));
   let fechas = n.categoria === "Rutina" ? "" : ` (añadido ${n.fecha_anadida}`;
   if (fechas && n.fecha_completada) fechas += `, completado ${n.fecha_completada}`;
   if (fechas) fechas += ")";
   return `#${n.numero} [${partes.join(" · ")}] ${n.contenido}${fechas}`;
+}
+
+function prioNum(v: unknown): number {
+  if (typeof v === "number" && [1, 2, 3].includes(v)) return v;
+  const s = String(v ?? "").toLowerCase().trim();
+  if (["1", "alta", "urgente", "importante"].includes(s)) return 1;
+  if (["2", "media", "normal"].includes(s)) return 2;
+  if (["3", "baja", "no urgente"].includes(s)) return 3;
+  return 0;
 }
 
 function enteros(v: unknown): number[] {
@@ -937,10 +971,12 @@ async function ejecutarHerramienta(nombre: string, args: Record<string, unknown>
     const tienda = texto_o(args.tienda);
     if (tienda) ruta += `&tienda=ilike.${encodeURIComponent(tienda)}`;
     const buscar = texto_o(args.buscar);
+  const prioFiltro = prioNum(args.prioridad);
+  if (prioFiltro) ruta += `&prioridad=eq.${prioFiltro}`;
     if (buscar) ruta += `&contenido=ilike.*${encodeURIComponent(buscar)}*`;
     ruta += estado === "completado"
       ? "&order=fecha_completada.desc,numero.desc"
-      : "&order=categoria.asc,fecha_anadida.asc,numero.asc";
+      : "&order=prioridad.asc,categoria.asc,fecha_anadida.asc,numero.asc";
     const r = await rest(ruta);
     if (!r.ok) return texto(`Error leyendo notas (${r.status})`, true);
     const filas: Nota[] = await r.json();
@@ -961,6 +997,7 @@ async function ejecutarHerramienta(nombre: string, args: Record<string, unknown>
       origen: llave.nombre,
       estado: categoria === "Rutina" ? "activo" : "pendiente",
       fecha_anadida: hoy(),
+    prioridad: prioNum(args.prioridad) || 2,
     };
     if (categoria === "Comprar") {
       const tiendaDicha = texto_o(args.tienda);
@@ -1018,6 +1055,8 @@ async function ejecutarHerramienta(nombre: string, args: Record<string, unknown>
     }
     const tienda = texto_o(args.tienda);
     if (tienda) cambios.tienda = tienda;
+  const prioNueva = prioNum(args.prioridad);
+  if (prioNueva) cambios.prioridad = prioNueva;
     if (!Object.keys(cambios).length) return texto("No hay nada que cambiar", true);
     const r = await rest(`notas?numero=eq.${numero}&select=${COLUMNAS}`, {
       method: "PATCH",
@@ -1060,14 +1099,54 @@ async function ejecutarHerramienta(nombre: string, args: Record<string, unknown>
   }
 
   if (nombre === "ver_cronometros") {
-    const cs = await rest("kalu_cronometros?select=id,nombre,inicio&order=inicio.asc");
+    const cs = await rest("kalu_cronometros?select=id,nombre,inicio,vueltas&order=inicio.asc");
     const lista: any[] = cs.ok ? await cs.json() : [];
     if (!lista.length) return texto("No hay ningún cronómetro corriendo.");
-    return texto(lista.map((c: any) => c.nombre + ": " + Math.round((Date.now() - Date.parse(c.inicio)) / 60000) + " min").join("\n"));
+    return texto(lista.map((c: any) => {
+      const nv = Array.isArray(c.vueltas) ? c.vueltas.length : 0;
+      return c.nombre + ": " + Math.round((Date.now() - Date.parse(c.inicio)) / 60000) + " min" + (nv ? " (" + nv + " vuelta" + (nv === 1 ? "" : "s") + ")" : "");
+    }).join("\n"));
+  }
+
+  if (nombre === "vuelta_cronometro") {
+    const cs = await rest("kalu_cronometros?select=id,nombre,inicio,vueltas&order=inicio.asc");
+    const lista: any[] = cs.ok ? await cs.json() : [];
+    if (!lista.length) return texto("No hay ningún cronómetro corriendo. Inicia uno primero.", true);
+    const cron = texto_o(args.cronometro);
+    let c: any = null;
+    if (cron) {
+      c = lista.find((x: any) => normaClave(x.nombre) === normaClave(cron)) ?? lista.find((x: any) => normaClave(x.nombre).includes(normaClave(cron)));
+      if (!c) return texto("No hay cronómetro con ese nombre. Corriendo: " + lista.map((x: any) => x.nombre).join(", "), true);
+    } else if (lista.length === 1) {
+      c = lista[0];
+    } else {
+      return texto("Hay varios corriendo: " + lista.map((x: any) => x.nombre).join(", ") + ". Indica en cuál marcar la vuelta (parámetro 'cronometro').", true);
+    }
+    const vueltas: any[] = Array.isArray(c.vueltas) ? c.vueltas : [];
+    const ahora = new Date().toISOString();
+    const previo = vueltas.length ? vueltas[vueltas.length - 1].t : c.inicio;
+    const seg = (Date.parse(ahora) - Date.parse(previo)) / 1000;
+    const num = vueltas.length + 1;
+    const nom = texto_o(args.nombre) || ("Vuelta " + num);
+    vueltas.push({ n: nom, t: ahora });
+    const up = await rest("kalu_cronometros?id=eq." + c.id, {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({ vueltas }),
+    });
+    if (!up.ok) return texto("Error marcando la vuelta (" + up.status + "). El cronómetro sigue corriendo.", true);
+    const total = (Date.parse(ahora) - Date.parse(c.inicio)) / 1000;
+    let prev = Date.parse(c.inicio);
+    const resumen = vueltas.map((v: any, i: number) => {
+      const d = (Date.parse(v.t) - prev) / 1000;
+      prev = Date.parse(v.t);
+      return (i + 1) + ". " + v.n + ": " + fmtSeg(d);
+    }).join("\n");
+    return texto("Vuelta " + num + " en '" + c.nombre + "': " + nom + " " + fmtSeg(seg) + ". Acumulado: " + fmtSeg(total) + ".\n" + resumen);
   }
 
   if (nombre === "parar_cronometro") {
-    const cs = await rest("kalu_cronometros?select=id,nombre,categoria,inicio&order=inicio.asc");
+    const cs = await rest("kalu_cronometros?select=id,nombre,categoria,inicio,vueltas&order=inicio.asc");
     const lista: any[] = cs.ok ? await cs.json() : [];
     if (!lista.length) return texto("No hay ningún cronómetro corriendo.", true);
     const nom = texto_o(args.nombre);
@@ -1081,6 +1160,20 @@ async function ejecutarHerramienta(nombre: string, args: Record<string, unknown>
       return texto("Hay varios corriendo: " + lista.map((x: any) => x.nombre).join(", ") + ". Pregúntale a Alejandro cuál parar.", true);
     }
     const min = Math.max(1, Math.round((Date.now() - Date.parse(c.inicio)) / 60000));
+    // Desglose de vueltas (si las hubo): cada vuelta y el tramo final después de la última.
+    let desglose = "";
+    const vueltasC: any[] = Array.isArray(c.vueltas) ? c.vueltas : [];
+    if (vueltasC.length) {
+      let prevT = Date.parse(c.inicio);
+      const partes = vueltasC.map((v: any, i: number) => {
+        const d = (Date.parse(v.t) - prevT) / 1000;
+        prevT = Date.parse(v.t);
+        return (i + 1) + ". " + v.n + ": " + fmtSeg(d);
+      });
+      const resto = (Date.now() - prevT) / 1000;
+      if (resto >= 5) partes.push((vueltasC.length + 1) + ". Resto: " + fmtSeg(resto));
+      desglose = partes.join("; ");
+    }
     const clave = normaClave(c.nombre);
     const rr = await rest("kalu_rastreos?clave=eq." + encodeURIComponent(clave) + "&select=id,nombre,categoria,medida,unidad");
     let rastreo: any = rr.ok ? (await rr.json())[0] : null;
@@ -1098,12 +1191,12 @@ async function ejecutarHerramienta(nombre: string, args: Record<string, unknown>
     const ins = await rest("kalu_registros", {
       method: "POST",
       headers: { Prefer: "return=minimal" },
-      body: JSON.stringify({ rastreo_id: rastreo.id, fecha: hoy(), valor: null, minutos: min, nota: texto_o(args.nota) || null }),
+      body: JSON.stringify({ rastreo_id: rastreo.id, fecha: hoy(), valor: null, minutos: min, nota: [texto_o(args.nota), desglose].filter(Boolean).join(" | ") || null }),
     });
     if (!ins.ok) return texto("Error anotando el tiempo (" + ins.status + "). El cronómetro sigue corriendo.", true);
     await rest("kalu_cronometros?id=eq." + c.id, { method: "DELETE" });
     const tot: any = (await datosRastreos()).find((x: any) => x.id === rastreo.id);
-    return texto("Cronómetro parado: " + rastreo.nombre + " " + min + " min. Hoy: " + fmtRastreo(tot, tot.hoy) + " · semana: " + fmtRastreo(tot, tot.sem));
+    return texto("Cronómetro parado: " + rastreo.nombre + " " + min + " min. Hoy: " + fmtRastreo(tot, tot.hoy) + " · semana: " + fmtRastreo(tot, tot.sem) + (desglose ? "\nVueltas: " + desglose : ""));
   }
 
   if (nombre === "anotar_rastreo") {
